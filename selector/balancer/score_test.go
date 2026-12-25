@@ -255,3 +255,190 @@ func TestBalancerDataUnavailableRateEWMA(t *testing.T) {
 	b.Report(context.Background(), "n2", "read", success)
 	assertFloat(t, "unavailable rate after the next success", read("n2").UnavailableRate, 0.16)
 }
+
+// DefaultScore 与内置公式逐项一致：score(c, baseline) 就是把候选拷贝成 ScoreInput 后交给 DefaultScore，
+// 所以 WithScoreFunc 的自定义函数可以以它为基础再缩放。
+func TestDefaultScoreMatchesTheBuiltinScore(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		state    nodeState
+		item     opState
+		weight   int64
+		baseline float64
+		want     float64
+	}{
+		{"sampled latency", nodeState{}, opState{latency: 0.1, latencySamples: 1}, 100, 0.5, 0.001},
+		{"unsampled uses the baseline", nodeState{}, opState{}, 100, 0.5, 0.005},
+		{"inflight", nodeState{totalInflight: 2}, opState{latency: 0.1, latencySamples: 1}, 100, 0.05, 0.003},
+		{"error rate", nodeState{}, opState{latency: 0.1, latencySamples: 1, errorRate: 0.5}, 100, 0.05, 0.003},
+		{"data unavailable rate", nodeState{}, opState{latency: 0.1, latencySamples: 1, unavailRate: 1}, 100, 0.05, 0.005},
+		{"node penalty", nodeState{nodePenalty: 1}, opState{latency: 0.1, latencySamples: 1}, 100, 0.05, 0.005},
+		{"weight", nodeState{}, opState{latency: 0.1, latencySamples: 1}, 50, 0.05, 0.002},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := candidate{state: &tt.state, item: &tt.item, weight: tt.weight}
+			assertFloat(t, "score", score(c, tt.baseline), tt.want)
+			assertFloat(t, "DefaultScore", DefaultScore(scoreInput(c, "read", tt.baseline)), tt.want)
+		})
+	}
+
+	// 并发、错误率、缺数据率与节点级罚分同时生效，权重摊薄分数。
+	all := ScoreInput{Weight: 50, Inflight: 2, Latency: 0.1, LatencySamples: 1, ErrorRate: 0.5, UnavailableRate: 1, NodePenalty: 1, ExplorationBase: 0.5}
+	assertFloat(t, "DefaultScore with every factor", DefaultScore(all), 0.1*3*3*5*5/50)
+
+	// 非正权重按 1 处理：零值 ScoreInput 得到有限的 0，而不是 +Inf 或 NaN，自定义打分直接以它为基础也不会失手。
+	assertFloat(t, "DefaultScore with a zero-value input", DefaultScore(ScoreInput{Weight: 0}), 0)
+	assertFloat(t, "DefaultScore with a negative weight", DefaultScore(ScoreInput{Weight: -5, ExplorationBase: 0.05}), 0.05)
+	assertFloat(t, "DefaultScore with zero weight and a baseline", DefaultScore(ScoreInput{Weight: 0, ExplorationBase: 0.05}), 0.05)
+}
+
+// scoreInput 把候选在选点时刻的状态逐字段拷贝成只读输入：节点、规范化后的 Operation、权重、两级在途数、
+// 延迟与错误率、已结算的节点级罚分、探索基线，以及 StateUpdater 写入的 CustomState。
+func TestScoreInputMirrorsTheCandidateState(t *testing.T) {
+	var inputs []ScoreInput
+	b, _ := frozenBalancer(
+		WithOpNormalizer(func(op string) string {
+			if op == "Subscribe" {
+				return "stream"
+			}
+			return op
+		}),
+		WithStateUpdater(func(_ any, op string, _ selector.DoneInfo) any { return "custom:" + op }),
+		WithScoreFunc(func(in ScoreInput) float64 {
+			inputs = append(inputs, in)
+			return DefaultScore(in)
+		}),
+	)
+	n1 := testNode(t, "n1")
+	b.Apply([]selector.Node{n1})
+	b.Report(context.Background(), "n1", "", selector.DoneInfo{Outcome: selector.OutcomeNodeError})
+	b.Report(context.Background(), "n1", "Subscribe", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: 100 * time.Millisecond})
+	b.Report(context.Background(), "n1", "Subscribe", selector.DoneInfo{Outcome: selector.OutcomeNodeError})
+
+	// 打分发生在本次选点计入在途之前：第一次选点看到的是此前已有的负载，也就是零。
+	if got := pickDone(t, b, []selector.Node{n1}, "Subscribe", selector.DoneInfo{Outcome: selector.OutcomeCanceled}); got != "n1" {
+		t.Fatalf("pick = %s, want n1", got)
+	}
+	if len(inputs) != 1 {
+		t.Fatalf("score func was called %d times, want once for the single eligible candidate", len(inputs))
+	}
+	in := inputs[0]
+	if in.Node == nil || in.Node.ID() != "n1" || in.Operation != "stream" || in.Weight != 100 {
+		t.Fatalf("ScoreInput identity = %+v, want node n1, operation stream and weight 100", in)
+	}
+	if in.Inflight != 0 || in.OpInflight != 0 {
+		t.Fatalf("ScoreInput inflight = %d / %d, want 0 / 0 before this pick is counted", in.Inflight, in.OpInflight)
+	}
+	assertFloat(t, "Latency", in.Latency, 0.1)
+	assertFloat(t, "ErrorRate", in.ErrorRate, 0.2)
+	assertFloat(t, "NodePenalty", in.NodePenalty, 1)
+	assertFloat(t, "ExplorationBase", in.ExplorationBase, 0.1)
+	if in.LatencySamples != 1 || in.UnavailableRate != 0 {
+		t.Fatalf("ScoreInput samples = %+v, want one latency sample and no unavailable rate", in)
+	}
+	if in.CustomState != "custom:stream" {
+		t.Fatalf("ScoreInput CustomState = %v, want the state left by the StateUpdater", in.CustomState)
+	}
+
+	// 一个尚未回灌的选点挂在途上时，下一次打分看到节点级与 Operation 级在途数各为 1。
+	// 挂起的那个选点自己也打了一次分，所以这里是第 3 份输入。
+	_, pending, err := b.Pick(context.Background(), selector.PickRequest{Operation: "Subscribe"}, []selector.Node{n1})
+	if err != nil {
+		t.Fatalf("pending Pick: %v", err)
+	}
+	pickDone(t, b, []selector.Node{n1}, "Subscribe", selector.DoneInfo{Outcome: selector.OutcomeCanceled})
+	if calls := len(inputs); calls != 3 || inputs[2].Inflight != 1 || inputs[2].OpInflight != 1 {
+		last := inputs[calls-1]
+		t.Fatalf("ScoreInput calls = %d, last inflight = %d / %d, want 3 calls and 1 / 1 on the last", calls, last.Inflight, last.OpInflight)
+	}
+	pending(context.Background(), selector.DoneInfo{Outcome: selector.OutcomeCanceled})
+}
+
+// WithScoreFunc 整体替换内置公式：选点只看自定义函数的返回值，内置的延迟、错误率与罚分都不再参与。
+func TestBalancerWithScoreFuncReplacesTheBuiltinFormula(t *testing.T) {
+	b, _ := frozenBalancer(WithScoreFunc(func(in ScoreInput) float64 {
+		if in.Node.ID() == "slow" {
+			return 1
+		}
+		return 2
+	}))
+	fast, slow := testNode(t, "fast"), testNode(t, "slow")
+	pool := []selector.Node{fast, slow}
+	// 内置公式下 fast 的 10ms 远胜 slow 的 1s，且 slow 还背着一次节点故障；自定义打分让 slow 恒当选。
+	b.Report(context.Background(), "fast", "read", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: 10 * time.Millisecond})
+	b.Report(context.Background(), "slow", "read", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: time.Second})
+	b.Report(context.Background(), "slow", "read", selector.DoneInfo{Outcome: selector.OutcomeNodeError})
+	for range 3 {
+		if got := pickDone(t, b, pool, "read", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: 10 * time.Millisecond}); got != "slow" {
+			t.Fatalf("pick = %s, want slow: the custom score must decide", got)
+		}
+	}
+}
+
+// 自定义打分只看到通过健康门禁的候选：冷却中的节点不参与打分，也不会当选。
+func TestBalancerWithScoreFuncSkipsGatedCandidates(t *testing.T) {
+	var scored []string
+	b, _ := frozenBalancer(WithScoreFunc(func(in ScoreInput) float64 {
+		scored = append(scored, in.Node.ID())
+		return 1
+	}))
+	cooled, ready := testNode(t, "cooled"), testNode(t, "ready")
+	pool := []selector.Node{cooled, ready}
+	b.Report(context.Background(), "cooled", "read", selector.DoneInfo{Outcome: selector.OutcomeRateLimited, RetryAfter: time.Minute})
+	if got := pickDone(t, b, pool, "read", selector.DoneInfo{Outcome: selector.OutcomeCanceled}); got != "ready" {
+		t.Fatalf("pick = %s, want ready", got)
+	}
+	if !slices.Equal(scored, []string{"ready"}) {
+		t.Fatalf("scored candidates = %v, want only ready: a cooled node never reaches the score func", scored)
+	}
+}
+
+// 自定义打分返回 NaN / ±Inf 的候选按极大代价处理：输给任何有限分数，-Inf 也不会因为「更小」而胜出；
+// 全部候选都非有限时仍按平手轮转选出节点，Pick 不会因为打分函数失手而选不出。
+func TestBalancerCustomScoreFallsBackOnNaNAndInf(t *testing.T) {
+	success := selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: 10 * time.Millisecond}
+	t.Run("a finite score beats every non-finite one", func(t *testing.T) {
+		b, _ := frozenBalancer(WithScoreFunc(func(in ScoreInput) float64 {
+			switch in.Node.ID() {
+			case "nan":
+				return math.NaN()
+			case "posinf":
+				return math.Inf(1)
+			case "neginf":
+				return math.Inf(-1)
+			}
+			return 1
+		}))
+		pool := []selector.Node{testNode(t, "nan"), testNode(t, "posinf"), testNode(t, "neginf"), testNode(t, "finite")}
+		for range 4 {
+			if got := pickDone(t, b, pool, "read", success); got != "finite" {
+				t.Fatalf("pick = %s, want finite: non-finite scores must lose to any finite score", got)
+			}
+		}
+	})
+	t.Run("all non-finite still picks by rotation", func(t *testing.T) {
+		b, _ := frozenBalancer(WithScoreFunc(func(ScoreInput) float64 { return math.NaN() }))
+		pool := []selector.Node{testNode(t, "a"), testNode(t, "b")}
+		var got []string
+		for range 4 {
+			got = append(got, pickDone(t, b, pool, "read", success))
+		}
+		if want := []string{"a", "b", "a", "b"}; !slices.Equal(got, want) {
+			t.Fatalf("picks = %v, want %v: a broken score func must not make Pick fail", got, want)
+		}
+	})
+}
+
+// WithScoreFunc(nil) 被忽略，保持内置公式：延迟 10ms 的 fast 仍然胜过 1s 的 slow。
+func TestWithScoreFuncNilKeepsTheBuiltinFormula(t *testing.T) {
+	b, _ := frozenBalancer(WithScoreFunc(nil))
+	fast, slow := testNode(t, "fast"), testNode(t, "slow")
+	pool := []selector.Node{fast, slow}
+	b.Report(context.Background(), "fast", "read", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: 10 * time.Millisecond})
+	b.Report(context.Background(), "slow", "read", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: time.Second})
+	for range 2 {
+		if got := pickDone(t, b, pool, "read", selector.DoneInfo{Outcome: selector.OutcomeSuccess, Duration: 10 * time.Millisecond}); got != "fast" {
+			t.Fatalf("pick = %s, want fast under the builtin formula", got)
+		}
+	}
+}

@@ -124,6 +124,7 @@ type config struct {
 	maxOps          int
 	normalize       func(string) string
 	updater         func(any, string, selector.DoneInfo) any
+	scoreFn         ScoreFunc
 	gate            CandidateGate
 	hooks           Hooks
 	alpha           float64
@@ -214,6 +215,19 @@ func WithOpNormalizer(fn func(string) string) Option {
 // 第二个参数是空串。
 func WithStateUpdater(fn func(any, string, selector.DoneInfo) any) Option {
 	return func(c *config) { c.updater = fn }
+}
+
+// WithScoreFunc 用自定义打分函数替换内置公式，适合长连接这类「在途数不反映负载」的场景：每个通过
+// 健康门禁的候选各调用一次，拿到只读的 ScoreInput（含 StateUpdater 维护的 CustomState），返回值是
+// 运行代价，越低越优先。fn 为 nil 时被忽略，保持内置公式 DefaultScore；返回 NaN 或 ±Inf 的候选按极大
+// 代价 math.MaxFloat64 处理。打分函数在 Balancer 内部锁内被调用，必须并发安全、不得阻塞，也不得回调
+// 同一个 Balancer。流式场景可直接用 NewStreamScoreFunc 或 StreamOptions。
+func WithScoreFunc(fn ScoreFunc) Option {
+	return func(c *config) {
+		if fn != nil {
+			c.scoreFn = fn
+		}
+	}
 }
 
 // WithCandidateGate 设置基础门禁后的候选集过滤函数。需要串联多个门禁时经 ChainCandidateGates 组合后传入。

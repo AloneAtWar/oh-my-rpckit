@@ -1,7 +1,8 @@
 # 节点选择底座（`selector`）：异构节点池的选点契约与 Kratos 适配
 
 本文说明如何用顶层包 `selector` 为区块链节点池做节点选择：谁来维护节点拓扑、一次选点如何表达意图、
-调用结果如何回灌，以及四条链的 HTTP SDK 怎样经 `WithSelector` 接入。`selector` 只依赖 Go 标准库，
+调用结果如何回灌，以及四条链的 HTTP SDK、两条 gRPC Streaming SDK 与它们的 hybrid 客户端怎样经
+`WithSelector` 接入。`selector` 只依赖 Go 标准库，
 不认识 Kratos、`registry` 或任何链；与 Kratos 生态的对接全部收在子包 `selector/kratos`，与各链 SDK、
 `jsonrpc`、扫链器、下游 RPC Proxy 的组合只发生在应用组装处。
 
@@ -41,6 +42,8 @@ Kratos 自带的 `selector` 面向同质化的无状态微服务：实例之间�
 | `DoneInfo` / `DoneFunc` | 调用结束后回传给 `Balancer` | `Err`、`Outcome`、可选的 `Duration` / `RetryAfter` / `ReplyMD` / `Attrs` |
 | `Peer` | 当前调用分支命中的节点 | 原子读写，供外层中间件经 `FromPeerContext` 读取，见 §7 |
 | `AttrKey[T]` / `Attrs` | 协议或链专属的路由属性 | 编译期类型安全，零值无分配；键用包级变量定义，如 `var KeyArchive = selector.NewAttrKey[bool]("evm.archive")` |
+| `StreamEvent` 与 `KeyStream*` 属性键 | 长连接两阶段生命周期的通用词汇 | `StreamEventOpened` / `Healthy` / `Closed` 经 `KeyStreamEvent` 回灌，`KeyStreamID`、`KeyStreamAliveDuration`、`KeyStreamObservedHeight`、`KeyStreamShortLived` 携带流 ID、存活时长、观测高度与是否短命；`NextStreamID()` 产出全局单调的流 ID，零分配，见 §5.6 |
+| `DrainNotifier` | 把拓扑摘除翻译成「节点下线」通知的 `Rebalancer` 中间层 | 包着任意下游 `Rebalancer`，零协程：`Apply` 做集合差，新加入或回归的节点换一个新 channel，消失的节点关闭其 `Drained(nodeID)` channel——关闭一定发生在下游 `Apply` 返回之后，被唤醒的重连不会再选中刚摘除的节点；`IsActive` 报告节点是否在最新拓扑中，见 §5.6 |
 
 `Outcome` 由调用方在 `DoneInfo` 中回传，让 `Balancer` 区分节点故障、限流、缺块与调用方取消：
 
@@ -109,6 +112,31 @@ Kratos 自带的 `selector` 面向同质化的无状态微服务：实例之间�
 `WithStateUpdater` 对节点级反馈同样生效，它看到的 Operation 是空串。`Snapshot()` 暴露 `NodeSnapshot.NodePenalty`
 （快照时刻已结算）与 `NodeFaults`，`OpSnapshot.UnavailableRate` 是各 Operation 的缺数据率。`TieredBalancer`
 原样转发 `Report`，节点级反馈经它到达内部 Balancer 时语义不变。
+
+**可插拔打分（Issue #56）。** 健康门禁之后的打分不再是写死的公式：`WithScoreFunc(fn)` 注入 `ScoreFunc`，
+`commitPick` 对每个通过门禁的候选组装一份 `ScoreInput`（`Node`、`Operation`、`Weight`、`Inflight`、
+`OpInflight`、`Latency`、`LatencySamples`、`ErrorRate`、`UnavailableRate`、`NodePenalty`、`ExplorationBase`
+与 `CustomState`）交给它，分数最低者当选；不注入时走 `DefaultScore`，公式与上面完全一致（零分配路径不变）。
+`ScoreFunc` 返回 NaN 或 ±Inf 时按 `math.MaxFloat64` 参与比较——该节点仍可被选中，一个坏掉的打分函数不会让
+`Pick` 直接失败。`ScoreInput.Latency` 在 `LatencySamples == 0` 时是 0 而不是探索基线：自定义打分在这种
+情况下要自己改用 `ExplorationBase`（`DefaultScore` 已经这么处理，可以直接以它为基础再缩放）。
+
+**流式 Profile（`selector/balancer/stream.go`，Issue #56）。** 长连接的选点回调只在握手期间计入在途数，
+一条流可以存活数小时，在途数反映不了节点负载。`balancer.StreamOptions(balancer.StreamProfileConfig{})`
+一次性装上两件套：
+
+- `NewStreamStateUpdater`：消费 §5.6 的流事件，把节点流画像维护成**不可变**的 `*StreamState`
+  （`ActiveStreams`、握手耗时 EWMA、短命断流率 EWMA、`ObservedHeight`，活跃流集合写时复制），放进
+  `CustomState` 槽位；读到它的 `NodeFilter`、`ScoreFunc` 与 `Snapshot` 可以安全地长期持有引用。
+  短命断流率一条流只在 `Closed` 时采样一次（`KeyStreamShortLived` 为真记 1，否则记 0），`Healthy` 不采样，
+  重复的 `Closed` 幂等：确认健康后立刻闪断的节点断流率会升到 1，而不是被健康样本稀释。
+- `NewStreamScoreFunc`：按 `(1 + 活跃流数) × (1 + 短命断流率×4) × (1 + 错误率×4) × (1 + 节点级罚分×4)
+  × 握手因子 ÷ 权重` 打分，握手因子是 `1 + min(握手耗时, 5s)×0.25`。Least-Connections、短命断流率与
+  节点罚分主导选点，而不是微秒级的 RTT 差异。
+
+`Balancer` 只有一个 `CustomState` 槽位，流式 Profile 独占它：需要并存别的自定义状态时自行实现
+`StateUpdater`，不要再叠加一个 updater。`StreamObservedHeight(view)` 读取节点当前的观测高度，可直接
+作为 `NewWatermarkGate` 的 `Read`。
 
 ## 3. 职责红线：`Apply` 与 `Report` / `DoneFunc`
 
@@ -193,8 +221,8 @@ registry.Discovery ─▶ selector/kratos.WatchDiscovery ─▶ [可选：探活
   `WithJSONRPCOptions` 传入），它给出的 `Attrs` 与 `ReplyMD` 原样进入 `DoneInfo`。便捷模式已经预置了
   各链的空值治理检视器（`<chain>sdk.NewResultInspector()`：语义上可空的 `null` 只记 `OutcomeDataUnavailable`，
   不采样延迟也不罚分），传入自己的检视器会整体替换它，见 `docs/jsonrpc.md` §4.5 与 §8。
-- 两条 gRPC Streaming SDK（`chain/solana/sdk/geyser/impl`、`chain/hyperliquid/sdk/streaming/impl`）目前
-  仍由 SDK 内部托管服务发现，尚未提供 `WithSelector`。
+- 两条 gRPC Streaming SDK（`chain/solana/sdk/geyser/impl`、`chain/hyperliquid/sdk/streaming/impl`）同样是
+  「直连 / 外部 selector」两种模式，但长连接的生命周期与回灌节奏不同，见 §5.6。
 
 ### 5.2 服务发现管道
 
@@ -290,6 +318,89 @@ func (g *Gate) Apply(nodes []selector.Node) {
 // WatchDiscovery(ctx, discovery, "eth-rpc", &Gate{downstream: sel, healthy: prober.IsHealthy}, ...)
 ```
 
+### 5.6 gRPC Streaming SDK 与 hybrid 客户端
+
+`chain/solana/sdk/geyser/impl` 与 `chain/hyperliquid/sdk/streaming/impl` 只有两种模式：不传 `WithSelector`
+是直连（拨 `endpoint`），传入 `WithSelector(sel)` 后每次订阅以 gRPC 方法名作为 `Operation` 经它选点，
+`endpoint` 只是逻辑标识。`WithSelector(nil)` 是构造期配置错误。SDK 自身零后台协程，**不再托管服务
+发现**：旧的 `WithDiscovery` / `WithSelectorBuilder` 已删除，节点监听由调用方经 `kratosselector.WatchDiscovery`
+在外部完成，scheme 过滤（`grpc` / `grpcs`）也随之交给调用方。
+
+长连接与 HTTP 请求的差别在于回灌节奏：HTTP 请求只有一次 `done`，一条流则要经历握手、确认健康、运行期
+水位与终止四个阶段。两条 Streaming SDK 按统一的两阶段生命周期回灌：
+
+| 阶段 | 回灌 | 结论 |
+| --- | --- | --- |
+| 建流失败（拨号、NewStream、发送订阅请求报错） | 带内 `done` 恰好一次，`Duration` 为建流耗时 | 调用方 ctx 已结束 → `OutcomeCanceled`；`ResourceExhausted` → `OutcomeRateLimited`；`Unimplemented` → `OutcomeUnsupported`；其余 → `OutcomeNodeError` |
+| 握手完成（订阅请求已发出） | 带内 `done` 恰好一次，`Duration` 为握手耗时，`Attrs` 带 `KeyStreamEvent=Opened` 与 `KeyStreamID` | `OutcomeObserved`：只更新自定义状态（活跃流数、握手耗时），不采样延迟也不罚分 |
+| 首次确认健康（Geyser 收到首个区块或应答 Ping / Hyperliquid 收到首个有效数据或 Pong） | 带外 `Report(nodeID, method, …)`，`Attrs` 带 `Healthy` 与 `KeyStreamID` | `OutcomeSuccess`，每条流恰好一次 |
+| 运行期高度前进 | 带外 `Report(nodeID, "", …)`，`Attrs` 带 `KeyStreamObservedHeight`，按 `WithHeightReportInterval`（默认 1s）节流 | `OutcomeObserved`（节点级，纯观测） |
+| 流终止 | 带外 `Report`，`Attrs` 带 `Closed`、`KeyStreamID`、`KeyStreamAliveDuration` 与 `KeyStreamShortLived` | 优雅关闭或调用方 ctx 结束 → `OutcomeObserved`；`ResourceExhausted` → `OutcomeRateLimited`；`Unimplemented` → `OutcomeUnsupported`；短命异常断流 → 操作级 `OutcomeNodeError`，再补一次节点级 `OutcomeNodeError`；长命稳定流断开 → `OutcomeObserved` |
+
+「稳定」由 `WithStableThreshold`（默认 10s）定义：流已确认健康且存活不短于它之后的断流才算长命稳定流，
+不因一次服务端重启误熔断节点；小于等于 0 时只要确认过健康即视为稳定。带外回灌通道默认就是注入的
+selector（它实现了 `Reporter` 时），`WithReporter` 可显式替换或传 nil 关闭。
+
+```go
+import (
+    "github.com/AloneAtWar/oh-my-rpckit/selector"
+    "github.com/AloneAtWar/oh-my-rpckit/selector/balancer"
+    kratosselector "github.com/AloneAtWar/oh-my-rpckit/selector/kratos"
+    geyserimpl "github.com/AloneAtWar/oh-my-blockchain/chain/solana/sdk/geyser/impl"
+    solanahybrid "github.com/AloneAtWar/oh-my-blockchain/chain/solana/client/hybrid"
+)
+
+// 流式 Profile：按活跃流数（Least-Connections）、短命断流率与握手耗时打分。
+b := balancer.New(balancer.StreamOptions(balancer.StreamProfileConfig{})...)
+sel := selector.NewDefaultSelector(b)
+
+// 拓扑一律经 DrainNotifier 推送：它把拓扑原样转发给 sel，并把节点摘除翻译成下线通知。
+drain := selector.NewDrainNotifier(sel)
+if err := kratosselector.WatchDiscovery(ctx, discovery, "solana-geyser", drain,
+    kratosselector.WithSchemes("grpc", "grpcs"), // scheme 过滤是调用方的事
+); err != nil {
+    return err
+}
+
+sub, err := geyserimpl.New("solana-geyser",
+    geyserimpl.WithSelector(sel),
+    geyserimpl.WithStableThreshold(10*time.Second),
+    geyserimpl.WithHeightReportInterval(time.Second),
+)
+
+// hybrid 客户端每次订阅以独立的 Peer 读取命中节点；失败时经 WithExclude 避开它换点重连。
+hybrid, err := solanahybrid.New(reader, sub,
+    solanahybrid.WithDrainWatcher(drain),
+    solanahybrid.WithDrainGrace(2*time.Second),
+)
+```
+
+**hybrid 客户端的重连语义。** `chain/solana/client/hybrid` 与 `chain/hyperliquid/client/hybrid` 的重连
+循环（各自的 `reconnect.go`）每次订阅都预注入一个新的 `Peer`，并经 `selector.WithContextOptions` 把本轮
+排除集以 `WithExclude` 透传给 selector；只有订阅器把 selector 选出的节点写回 `Peer` 时才按「节点池」处置，
+直连模式或自定义订阅器不写 `Peer` 时行为与以前一致（`InvalidArgument` / `FailedPrecondition` 立刻停止）。
+
+| 场景 | 处置 |
+| --- | --- |
+| 命中节点建流失败或短命断流（未达 `WithReconnectStableAfter`） | 节点加入本轮排除集，下一次订阅避开它；`ReasonAllExcluded` 清空排除集从头再来 |
+| 稳定运行过的流断开 | 清空排除集、重置退避（节点拒绝除外：它不会自愈） |
+| selector 返回 `ReasonRateLimited` | 退避至少等到 `RetryAfter` |
+| 节点拒绝（`Unauthenticated` / `PermissionDenied` / `Unimplemented`） | 节点池里只排除该节点继续换点；直连模式或整轮排除后剩下的只有拒绝时停止 |
+| `InvalidArgument` / `FailedPrecondition` | 客户端自己的参数错误，立即停止 |
+
+`WithDrainWatcher(drain)` 注入 `DrainNotifier`（或任何实现 `Drained` / `IsActive` 的窄接口）：命中节点被
+拓扑摘除时，后台循环优雅关闭当前流并立即换点，不记录 `LastStreamError`、不排除节点、不叠加退避；
+Hyperliquid 的每条订阅流从各自的下一个高度续订。摘除前已经稳定运行的流（同 `WithReconnectStableAfter`
+的判定）顺带清空排除集、重置退避，数小时前的旧排除集与旧退避不会遗留到后续重连里。`WithDrainGrace`
+（默认 0）给一个二次确认窗口：等待这么久后节点又回到拓扑里（`IsActive` 为真）说明只是瞬时的拓扑抖动，
+忽略本次通知继续使用当前流；宽限期内流自己报错退出则按故障处理，不会被当成摘除。`Client.Close` 会等
+这条流的下线监听退出后才返回，不留残留协程。
+
+`DrainNotifier.Apply` 分三个阶段：先给新上线或回归的节点换上新 channel，再在锁外把拓扑转发给下游
+selector，最后才关闭并摘除下线节点的 channel。下线通知因此一定晚于 selector 的拓扑切换——被通知
+唤醒的重连随即重新选点，不会再命中刚摘除的节点；下游 `Apply` 期间反向查询 `Drained` / `IsActive`
+不会死锁；并发的 `Apply` 被串行化，通知表与下游看到的拓扑保持同一顺序。
+
 ## 6. 软 Pin 与 `ErrPinnedNodeUnavailable`
 
 `WithPin(nodeID)` 要求固定打到某个 `Node.ID()`。它是**软** Pin：被指定的节点仍然要经过 `Exclude`、
@@ -357,6 +468,8 @@ if node := peer.Node(); node != nil {
 ```
 
 `Transporter.Endpoint()` 始终是构造时传入的逻辑标识或直连配置；真实命中的节点只能经 `Peer` 读取。
+两条 Streaming SDK 在 `WithSelector` 模式下同样把选中的节点写回调用方预注入的 `Peer`（直连模式是 ID 为
+`"direct"` 的静态节点）；hybrid 客户端在订阅返回后读取它，据此决定失败时排除谁、下线时切换谁（§5.6）。
 Hedge 的每个分支各持有自己的 `Peer`，外层据此读取在途分支的节点、经 `WithExclude` 让下一个分支
 避开它。
 
@@ -466,6 +579,9 @@ JSON-RPC 这一半的翻译统一收在顶层 `jsonrpc` 的错误分类链里（
   `OutcomeUnsupported`，其余 5xx 与 401 / 403 → `OutcomeNodeError`，400 等其余 4xx → `OutcomeSuccess`
   （请求本身的问题，透传）。是否换节点由 `jsonrpc.IsRetryable` 回答：429、5xx、404 / 405 / 501、
   401 / 403 重试，其余 4xx 不重试。
+- gRPC Streaming（两条 Streaming SDK）：建流阶段按 status 翻译——`ResourceExhausted` →
+  `OutcomeRateLimited`、`Unimplemented` → `OutcomeUnsupported`、调用方 ctx 结束 → `OutcomeCanceled`、其余 →
+  `OutcomeNodeError`；建流之后流进入两阶段生命周期，健康确认、运行期水位与终止按 §5.6 的表回灌。
 
 自定义 `Balancer` 只依赖 `Outcome` 与 `DoneInfo`，不必了解任何一条链的错误文本。
 
@@ -482,8 +598,12 @@ JSON-RPC 这一半的翻译统一收在顶层 `jsonrpc` 的错误分类链里（
 ```bash
 go test -race -count=1 ./selector/...
 go test -race -count=1 ./chain/btc/sdk/impl ./chain/evm/sdk/impl ./chain/solana/sdk/impl ./chain/hyperliquid/sdk/impl
+go test -race -count=1 ./chain/solana/sdk/geyser/impl ./chain/hyperliquid/sdk/streaming/impl ./chain/solana/client/hybrid ./chain/hyperliquid/client/hybrid
 make lint        # depguard 强制 selector 只 import 标准库，selector/kratos 只 import 标准库、selector 与 kratos/v3
 ```
 
 修改 `WatchDiscovery` 的重建逻辑后必须运行 `-race`：`discovery_rebuild_test.go` 覆盖了取消类错误、
 连续失败、`d.Watch` 报错、退避不归零、`ctx` 结束与重建并发等场景，并按调用栈核对没有协程残留。
+Streaming SDK 与 hybrid 的测试里带有 `WatchDiscovery` 驱动的端到端用例与 bufconn 模拟服务端，
+`selector/stream_test.go`、`selector/drain_test.go` 与 `selector/balancer/stream_test.go` 覆盖流事件、
+下线通知代际与流式 Profile 的并发读写。
