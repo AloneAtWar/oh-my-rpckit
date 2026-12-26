@@ -43,7 +43,7 @@ Kratos 自带的 `selector` 面向同质化的无状态微服务：实例之间�
 | `Peer` | 当前调用分支命中的节点 | 原子读写，供外层中间件经 `FromPeerContext` 读取，见 §7 |
 | `AttrKey[T]` / `Attrs` | 协议或链专属的路由属性 | 编译期类型安全，零值无分配；键用包级变量定义，如 `var KeyArchive = selector.NewAttrKey[bool]("evm.archive")` |
 | `StreamEvent` 与 `KeyStream*` 属性键 | 长连接两阶段生命周期的通用词汇 | `StreamEventOpened` / `Healthy` / `Closed` 经 `KeyStreamEvent` 回灌，`KeyStreamID`、`KeyStreamAliveDuration`、`KeyStreamObservedHeight`、`KeyStreamShortLived` 携带流 ID、存活时长、观测高度与是否短命；`NextStreamID()` 产出全局单调的流 ID，零分配，见 §5.6 |
-| `DrainNotifier` | 把拓扑摘除翻译成「节点下线」通知的 `Rebalancer` 中间层 | 包着任意下游 `Rebalancer`，零协程：`Apply` 做集合差，新加入或回归的节点换一个新 channel，消失的节点关闭其 `Drained(nodeID)` channel——关闭一定发生在下游 `Apply` 返回之后，被唤醒的重连不会再选中刚摘除的节点；`IsActive` 报告节点是否在最新拓扑中，见 §5.6 |
+| `DrainNotifier` / `DrainWatcher` | 把拓扑摘除翻译成「节点下线」通知的 `Rebalancer` 中间层及其只读消费契约 | `DrainNotifier` 包着任意下游 `Rebalancer`，零协程：`Apply` 做集合差，新加入或回归的节点换一个新 channel，消失的节点关闭其 `Drained(nodeID)` channel——关闭一定发生在下游 `Apply` 返回之后，被唤醒的重连不会再选中刚摘除的节点；`IsActive` 报告节点是否在最新拓扑中。`DrainWatcher` 抽取其只读方法集供 `stream.Reconnector` 等重连循环消费，见 §5.6 与 [docs/stream.md](stream.md) |
 
 `Outcome` 由调用方在 `DoneInfo` 中回传，让 `Balancer` 区分节点故障、限流、缺块与调用方取消：
 
