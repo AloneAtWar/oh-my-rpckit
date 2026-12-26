@@ -2,6 +2,10 @@ package stream
 
 import (
 	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,6 +21,7 @@ const DefaultBuffer = 1
 //   - 流终止后仍排空缓冲区内已就绪的数据，缓冲排空后的 Recv 返回终止错误。
 type Stream[T any] interface {
 	// Recv 阻塞等待下一条数据项，直到收到数据、ctx 结束或流终止。
+	// 调用时已结束的 ctx 优先于缓冲数据与终态错误，立即返回 ctx.Err()。
 	Recv(ctx context.Context) (T, error)
 	// Close 主动优雅关闭流并等待后台协程全部退出。多次调用幂等。
 	Close() error
@@ -70,4 +75,202 @@ type PumpConfig[T any] struct {
 	WrapTerminal func(terminal error) error
 	// Clock 可选时钟源，便于确定性测试；为 nil 时使用 time.Now。
 	Clock func() time.Time
+}
+
+type bufferedStream[T any] struct {
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	cfg        PumpConfig[T]
+	results    chan T
+	done       chan struct{}
+	terminal   error // 由 readLoop 写入，关闭 results 后才可读。
+	receiving  atomic.Bool
+	closeOnce  sync.Once
+	sendMu     sync.Mutex
+	helpers    sync.WaitGroup
+	idleMu     sync.Mutex
+	delivering bool
+	lastActive time.Time
+}
+
+// New 启动单消费者缓冲流。传入的 cancel 应当取消 ctx，本包也可在其为空时自行派生。
+func New[T any](ctx context.Context, cancel context.CancelCauseFunc, cfg PumpConfig[T]) (Stream[T], error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if cfg.Pump == nil {
+		return nil, errors.New("stream: missing pump")
+	}
+	if cancel == nil {
+		ctx, cancel = context.WithCancelCause(ctx)
+	}
+	if cfg.Buffer < 1 {
+		cfg.Buffer = DefaultBuffer
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	if cfg.Health == nil {
+		cfg.Health = noopHealth{}
+	}
+	s := &bufferedStream[T]{ctx: ctx, cancel: cancel, cfg: cfg, results: make(chan T, cfg.Buffer), done: make(chan struct{})}
+	if cfg.IdleTimeout > 0 {
+		s.lastActive = cfg.Clock()
+		s.helpers.Go(s.watchIdle)
+	}
+	if cfg.PingInterval > 0 && cfg.OnPing != nil {
+		s.helpers.Go(s.pingLoop)
+	}
+	go s.readLoop()
+	return s, nil
+}
+
+func (s *bufferedStream[T]) Recv(ctx context.Context) (T, error) {
+	var zero T
+	if ctx == nil {
+		return zero, ErrNilContext
+	}
+	if !s.receiving.CompareAndSwap(false, true) {
+		return zero, ErrConcurrentRecv
+	}
+	defer s.receiving.Store(false)
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	// 只读 results，避免流 ctx 的取消先于终态发布而吞掉缓冲数据或包装错误。
+	select {
+	case item, ok := <-s.results:
+		if !ok {
+			return zero, s.terminal
+		}
+		return item, nil
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}
+
+func (s *bufferedStream[T]) Close() error {
+	s.closeOnce.Do(func() {
+		s.cancel(ErrClosed)
+		if s.cfg.CloseSend != nil {
+			s.sendMu.Lock()
+			defer s.sendMu.Unlock()
+			_ = s.cfg.CloseSend()
+		}
+	})
+	<-s.done
+	return nil
+}
+
+func (s *bufferedStream[T]) Context() context.Context { return s.ctx }
+
+func (s *bufferedStream[T]) Health() Health { return s.cfg.Health }
+
+func (s *bufferedStream[T]) Deliver(item T) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
+	if s.cfg.IdleTimeout > 0 {
+		s.idleMu.Lock()
+		s.delivering = true
+		s.idleMu.Unlock()
+		defer func() {
+			s.idleMu.Lock()
+			s.delivering = false
+			s.idleMu.Unlock()
+		}()
+	}
+	select {
+	case s.results <- item:
+		s.SignalActivity()
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+func (s *bufferedStream[T]) SignalActivity() {
+	if s.cfg.IdleTimeout > 0 {
+		s.idleMu.Lock()
+		s.lastActive = s.cfg.Clock()
+		s.idleMu.Unlock()
+	}
+}
+
+func (s *bufferedStream[T]) Send(fn func() error) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if err := context.Cause(s.ctx); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (s *bufferedStream[T]) readLoop() {
+	raw := s.cfg.Pump(s.ctx, s)
+	if cause := context.Cause(s.ctx); cause != nil {
+		raw = cause
+	} else if raw == nil {
+		raw = io.EOF
+	}
+	s.cancel(raw)
+	// 在上述检查和 cancel 之间发生的第一次取消仍然优先。
+	if cause := context.Cause(s.ctx); cause != nil {
+		raw = cause
+	}
+	s.helpers.Wait()
+	if s.cfg.CloseConn != nil {
+		s.sendMu.Lock()
+		_ = s.cfg.CloseConn()
+		s.sendMu.Unlock()
+	}
+	s.terminal = raw
+	if s.cfg.WrapTerminal != nil {
+		s.terminal = s.cfg.WrapTerminal(raw)
+	}
+	s.cfg.Health.ReportClosed(raw)
+	// 收到终态错误的消费者可以立即重新选点，故必须先完成断流回灌。
+	close(s.results)
+	close(s.done)
+}
+
+func (s *bufferedStream[T]) watchIdle() {
+	timer := time.NewTimer(s.cfg.IdleTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+			// 只在到期时复查最后活跃时间，不需要每帧唤醒看门狗。
+			s.idleMu.Lock()
+			remaining := s.cfg.IdleTimeout
+			if !s.delivering {
+				remaining -= s.cfg.Clock().Sub(s.lastActive)
+			}
+			if remaining <= 0 {
+				s.cancel(ErrIdleTimeout)
+				s.idleMu.Unlock()
+				return
+			}
+			s.idleMu.Unlock()
+			timer.Reset(remaining)
+		}
+	}
+}
+
+func (s *bufferedStream[T]) pingLoop() {
+	ticker := time.NewTicker(s.cfg.PingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.Send(func() error { return s.cfg.OnPing(s.ctx) }); err != nil {
+				s.cancel(err)
+				return
+			}
+		}
+	}
 }

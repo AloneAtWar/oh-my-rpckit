@@ -1,6 +1,9 @@
 package stream
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/AloneAtWar/oh-my-rpckit/selector"
@@ -81,3 +84,110 @@ func Attrs(event selector.StreamEvent, streamID uint64, extra ...selector.Attr) 
 	pairs = append(pairs, selector.KeyStreamEvent.Value(event), selector.KeyStreamID.Value(streamID))
 	return selector.NewAttrs(append(pairs, extra...)...)
 }
+
+type health struct {
+	parent     context.Context
+	cfg        HealthConfig
+	info       HandshakeInfo
+	opened     time.Time
+	confirm    sync.Once
+	healthy    bool // 仅由 confirm.Do 写入，在它完成后读取。
+	closed     sync.Once
+	heightMu   sync.Mutex
+	lastHeight uint64
+	lastReport time.Time
+}
+
+// NewHealth 创建一条已完成握手的流的健康回灌器。
+func NewHealth(parentCtx context.Context, cfg HealthConfig, info HandshakeInfo) Health {
+	if cfg.Reporter == nil || info.NodeID == "" {
+		return noopHealth{}
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	return &health{parent: parentCtx, cfg: cfg, info: info, opened: cfg.Clock()}
+}
+
+func (h *health) MarkHealthy() {
+	h.confirm.Do(func() {
+		h.healthy = true
+		h.report(h.info.Operation, selector.DoneInfo{
+			Outcome:  selector.OutcomeSuccess,
+			Duration: h.info.Handshake,
+			Attrs:    Attrs(selector.StreamEventHealthy, h.info.StreamID),
+		})
+	})
+}
+
+func (h *health) ReportHeight(height uint64) {
+	if !h.advanceHeight(height) {
+		return
+	}
+	h.report("", selector.DoneInfo{
+		Outcome: selector.OutcomeObserved,
+		Attrs:   selector.NewAttrs(selector.KeyStreamObservedHeight.Value(height)),
+	})
+}
+
+func (h *health) ReportClosed(terminal error) {
+	h.closed.Do(func() {
+		// 占用尚未开始的健康确认，或等待在途 Healthy 送达后再发送 Closed。
+		h.confirm.Do(func() {})
+		alive := h.cfg.Clock().Sub(h.opened)
+		short := false
+		info := selector.DoneInfo{Outcome: selector.OutcomeObserved}
+		if !h.ended(terminal) {
+			short = !h.healthy || (h.cfg.StableThreshold > 0 && alive < h.cfg.StableThreshold)
+			info.Err = terminal
+			if h.cfg.Classifier != nil {
+				info.Outcome = h.cfg.Classifier.ClassifyClosed(terminal, short)
+			} else if short {
+				info.Outcome = selector.OutcomeNodeError
+			}
+		}
+		info.Attrs = Attrs(selector.StreamEventClosed, h.info.StreamID,
+			selector.KeyStreamAliveDuration.Value(alive),
+			selector.KeyStreamShortLived.Value(short),
+		)
+		h.report(h.info.Operation, info)
+		if info.Outcome == selector.OutcomeNodeError {
+			h.report("", selector.DoneInfo{Err: terminal, Outcome: info.Outcome})
+		}
+	})
+}
+
+func (h *health) advanceHeight(height uint64) bool {
+	h.heightMu.Lock()
+	defer h.heightMu.Unlock()
+	if height <= h.lastHeight {
+		return false
+	}
+	now := h.cfg.Clock()
+	if interval := h.cfg.HeightReportInterval; interval > 0 && h.lastHeight != 0 && now.Sub(h.lastReport) < interval {
+		return false
+	}
+	h.lastHeight, h.lastReport = height, now
+	return true
+}
+
+func (h *health) report(op string, info selector.DoneInfo) {
+	h.cfg.Reporter.Report(context.WithoutCancel(h.parent), h.info.NodeID, op, info)
+}
+
+func (h *health) ended(terminal error) bool {
+	if errors.Is(terminal, ErrClosed) {
+		return true
+	}
+	err := h.parent.Err()
+	return err != nil && (errors.Is(terminal, err) || errors.Is(terminal, context.Cause(h.parent)))
+}
+
+type noopHealth struct{}
+
+func (noopHealth) MarkHealthy()        {}
+func (noopHealth) ReportHeight(uint64) {}
+func (noopHealth) ReportClosed(error)  {}

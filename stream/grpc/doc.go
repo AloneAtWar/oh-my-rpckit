@@ -21,10 +21,11 @@
 //
 //	grpcstream "github.com/AloneAtWar/oh-my-rpckit/stream/grpc"
 //
-// 计划构造入口与选项（具体实现阶段补齐）：
+// 构造入口与选项：
 //   - DefaultClassifier() Classifier
 //   - NewOpener[Req, T any](endpoint string, spec OpenSpec[Req, T], opts ...Option) (Opener[Req, T], error)
 //   - WaitReady(ctx context.Context, conn *stdgrpc.ClientConn, timeout time.Duration) error
+//   - RedactEndpoint(raw string) string
 //   - Option：WithSelector / WithReporter / WithClassifier / WithMiddlewares / WithHeaders / WithNodeHeaders /
 //     WithDialOptions / WithTransportCredentials / WithConnectTimeout / WithIdleTimeout / WithPingInterval /
 //     WithKeepalive / WithMaxRecvMessageSize / WithStreamBuffer / WithStableThreshold /

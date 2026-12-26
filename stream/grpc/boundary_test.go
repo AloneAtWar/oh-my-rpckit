@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -50,4 +51,15 @@ func allowedImport(path string) bool {
 	}
 	first, _, _ := strings.Cut(path, "/")
 	return !strings.Contains(first, ".")
+}
+
+// TestOpenerExposesNoClose 确认建流器具体类型本身不持有需要关闭的资源。
+func TestOpenerExposesNoClose(t *testing.T) {
+	o, err := NewOpener("", protocol("Subscribe", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reflect.TypeOf(o).MethodByName("Close"); ok {
+		t.Errorf("%T must not expose Close", o)
+	}
 }

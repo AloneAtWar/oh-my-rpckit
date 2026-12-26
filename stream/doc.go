@@ -16,7 +16,7 @@
 // 与 boundary_test.go 共同核对），绝不依赖 gRPC、Kratos 或任何业务包。具体协议适配（如 gRPC 拨号、
 // status.Code 分类与 Kratos Transporter/Middleware 集成）放在子包 stream/grpc。
 //
-// 计划构造入口（具体实现阶段补齐）：
+// 构造入口：
 //   - NewHealth(parentCtx context.Context, cfg HealthConfig, info HandshakeInfo) Health
 //   - New[T any](ctx context.Context, cancel context.CancelCauseFunc, cfg PumpConfig[T]) (Stream[T], error)
 //   - NewReconnector[S io.Closer](cfg ReconnectConfig) (Reconnector[S], error)
