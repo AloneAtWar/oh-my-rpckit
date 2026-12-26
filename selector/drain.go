@@ -5,7 +5,23 @@ import (
 	"sync"
 )
 
-var _ Rebalancer = (*DrainNotifier)(nil)
+var (
+	_ Rebalancer   = (*DrainNotifier)(nil)
+	_ DrainWatcher = (*DrainNotifier)(nil)
+)
+
+// DrainWatcher 是拓扑下线通知的窄只读契约，*DrainNotifier 天然满足它。长连接重连循环只需依赖这个接口，
+// 无需感知拓扑维护方（Rebalancer）。
+//
+// 通知 channel 必须等 selector 的拓扑切换完成后才关闭：被唤醒的重连随即重新选点，提前关闭会重新命中
+// 刚摘除的节点。
+type DrainWatcher interface {
+	// Drained 返回 nodeID 的下线通知 channel：节点在线时是未关闭的 channel，已下线时是已关闭的
+	// channel，尚未收到过任何 Apply 或 nodeID 为空串时返回 nil（永不触发）。
+	Drained(nodeID string) <-chan struct{}
+	// IsActive 报告 nodeID 是否处于最新拓扑中。尚未收到过 Apply 或 nodeID 为空串时返回 false。
+	IsActive(nodeID string) bool
+}
 
 // DrainNotifier 是非阻塞的拓扑下线通知器。它包在任意 Rebalancer 之外，按 Node.ID() 跟踪最新拓扑：
 // 节点从拓扑中消失时关闭它的通知 channel，长连接的持有者据此优雅收尾并换点。它自身零协程，
