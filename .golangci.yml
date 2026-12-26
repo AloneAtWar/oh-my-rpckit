@@ -120,6 +120,25 @@ linters:
             - $gostd
             - github.com/AloneAtWar/oh-my-rpckit/selector
             - github.com/AloneAtWar/oh-my-rpckit/jsonrpc
+        foundation-stream:
+          files:
+            - "**/stream/*.go"
+            - "!**/*_test.go"
+          list-mode: strict
+          allow:
+            - $gostd
+            - github.com/AloneAtWar/oh-my-rpckit/selector
+        foundation-stream-grpc:
+          files:
+            - "**/stream/grpc/*.go"
+            - "!**/*_test.go"
+          list-mode: strict
+          allow:
+            - $gostd
+            - github.com/AloneAtWar/oh-my-rpckit/selector
+            - github.com/AloneAtWar/oh-my-rpckit/stream
+            - github.com/go-kratos/kratos/v3
+            - google.golang.org/grpc
     funcorder:
       constructor: true
       struct-method: true
